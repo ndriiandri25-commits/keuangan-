@@ -1,0 +1,461 @@
+code gs keuangan Salinan andri
+
+
+
+function doGet() {
+  return HtmlService.createTemplateFromFile('Index')
+    .evaluate()
+    .setTitle('KeuanganApp — Modern Personal Finance Dashboard')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function parseIndonesianNumber(val) {
+  if (typeof val === 'number') return isNaN(val) ? 0 : val;
+  if (val === null || val === undefined || val === '') return 0;
+
+  let str = String(val).trim();
+  const isNegative = /^\(.*\)$/.test(str) || str.startsWith('-');
+  str = str.replace(/[^0-9.,-]/g, '');
+  if (!str) return 0;
+
+  if (str.indexOf(',') > -1 && str.indexOf('.') > -1) {
+    str = str.replace(/\./g, '').replace(',', '.');
+  } else if (str.indexOf('.') > -1) {
+    const parts = str.split('.');
+    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) {
+      str = str.replace(/\./g, '');
+    }
+  } else if (str.indexOf(',') > -1) {
+    const parts = str.split(',');
+    if (parts.length === 2 && parts[1].length === 3) {
+      str = str.replace(/,/g, '');
+    } else {
+      str = str.replace(',', '.');
+    }
+  }
+
+  let num = Number(str);
+  if (isNaN(num)) return 0;
+  if (isNegative && num > 0) num = -num;
+  return num;
+}
+
+function findHeaderCol(headers, keywords, fallbackIdx) {
+  for (let i = 0; i < headers.length; i++) {
+    const h = String(headers[i] || '').trim().toLowerCase();
+    if (!h) continue;
+    for (let k = 0; k < keywords.length; k++) {
+      if (h === keywords[k] || h.indexOf(keywords[k]) > -1) {
+        return i;
+      }
+    }
+  }
+  return fallbackIdx;
+}
+
+function parseRowDate(rawDateVal, fallbackDate) {
+  if (rawDateVal instanceof Date && !isNaN(rawDateVal.getTime())) {
+    return rawDateVal;
+  }
+  if (typeof rawDateVal === 'number' && rawDateVal > 20000) {
+    const excelEpoch = new Date(Date.UTC(1899, 11, 30));
+    const dt = new Date(excelEpoch.getTime() + rawDateVal * 86400000);
+    if (!isNaN(dt.getTime())) return dt;
+  }
+  if (rawDateVal) {
+    const str = String(rawDateVal).trim();
+    const idMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+    if (idMatch) {
+      const day = parseInt(idMatch[1], 10);
+      const month = parseInt(idMatch[2], 10) - 1;
+      const year = parseInt(idMatch[3], 10);
+      const parsed = new Date(year, month, day);
+      if (!isNaN(parsed.getTime())) return parsed;
+    }
+    const dt = new Date(str);
+    if (!isNaN(dt.getTime())) return dt;
+  }
+  return fallbackDate;
+}
+
+function getAllAppData() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tz = Session.getScriptTimeZone() || 'Asia/Jakarta';
+
+  // 1. TAB TRANSAKSI
+  const sheetTx = ss.getSheetByName('Transaksi');
+  let pHariIni = 0, pBulanIni = 0, pTahunIni = 0, pSeluruh = 0;
+  let kHariIni = 0, kBulanIni = 0, kTahunIni = 0, kSeluruh = 0;
+  const monthlyMasuk = Array(12).fill(0);
+  const monthlyKeluar = Array(12).fill(0);
+  const transactions = [];
+  const categoryTotals = {};
+
+  const now = new Date();
+  const todayStr = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  const currentMonth = now.getMonth();
+  const currentYear = now.getFullYear();
+
+  if (sheetTx && sheetTx.getLastRow() >= 2) {
+    const lastRow = sheetTx.getLastRow();
+    const lastCol = Math.max(sheetTx.getLastColumn(), 9);
+    const scanLimit = Math.min(lastRow, 15);
+    const scanRows = sheetTx.getRange(1, 1, scanLimit, lastCol).getValues();
+
+    let headerRowIndex = 7;
+    for (let r = 0; r < scanRows.length; r++) {
+      const rowStr = scanRows[r].join(' ').toLowerCase();
+      if (rowStr.includes('tanggal') && (rowStr.includes('nominal') || rowStr.includes('tipe'))) {
+        headerRowIndex = r;
+        break;
+      }
+    }
+
+    const headers = scanRows[headerRowIndex] || [];
+    const dataStartRow = headerRowIndex + 2;
+
+    if (lastRow >= dataStartRow) {
+      const idxNo = findHeaderCol(headers, ['no'], 0);
+      const idxTanggal = findHeaderCol(headers, ['tanggal', 'tgl'], 1);
+      const idxKet = findHeaderCol(headers, ['keterangan', 'uraian'], 2);
+      const idxJenis = findHeaderCol(headers, ['tipe', 'jenis'], 3);
+      const idxKategori = findHeaderCol(headers, ['kategori'], 4);
+      const idxNominal = findHeaderCol(headers, ['nominal', 'jumlah'], 5);
+      const idxMetode = findHeaderCol(headers, ['metode', 'akun'], 6);
+      const idxStatus = findHeaderCol(headers, ['status'], 7);
+      const idxCatatan = findHeaderCol(headers, ['catatan'], 8);
+
+      const numRows = lastRow - dataStartRow + 1;
+      const dataTx = sheetTx.getRange(dataStartRow, 1, numRows, lastCol).getValues();
+
+      dataTx.forEach(row => {
+        const rawDateVal = row[idxTanggal];
+        const ketVal = String(row[idxKet] || '').trim();
+        const nominal = parseIndonesianNumber(row[idxNominal]);
+
+        if (!rawDateVal && !ketVal && nominal === 0) return;
+
+        const rowDate = parseRowDate(rawDateVal, now);
+        const dateStr = Utilities.formatDate(rowDate, tz, 'yyyy-MM-dd');
+        const displayDate = Utilities.formatDate(rowDate, tz, 'dd MMM yyyy');
+        const rowMonth = rowDate.getMonth();
+        const rowYear = rowDate.getFullYear();
+
+        const tipeRaw = String(row[idxJenis] || '').trim().toLowerCase();
+        const isMasuk = tipeRaw.includes('pemasukan') || tipeRaw.includes('masuk');
+        const isKeluar = tipeRaw.includes('pengeluaran') || tipeRaw.includes('keluar') || nominal < 0;
+
+        const jenis = isMasuk && !isKeluar ? 'Pemasukan' : 'Pengeluaran';
+        const absNominal = Math.abs(nominal);
+        const kategori = String(row[idxKategori] || 'Umum').trim() || 'Umum';
+        const metode = String(row[idxMetode] || 'Transfer Bank').trim();
+        const status = String(row[idxStatus] || 'Berhasil').trim();
+        const catatan = String(row[idxCatatan] || '-').trim();
+
+        transactions.push({
+          no: row[idxNo] || transactions.length + 1,
+          tanggal: displayDate,
+          rawDate: dateStr,
+          keterangan: ketVal || '-',
+          kategori: kategori,
+          jenis: jenis,
+          nominal: absNominal,
+          metode: metode,
+          status: status,
+          catatan: catatan
+        });
+
+        if (jenis === 'Pemasukan') {
+          pSeluruh += absNominal;
+          if (rowYear === currentYear) {
+            pTahunIni += absNominal;
+            monthlyMasuk[rowMonth] += absNominal;
+            if (rowMonth === currentMonth) {
+              pBulanIni += absNominal;
+              if (dateStr === todayStr) pHariIni += absNominal;
+            }
+          }
+        } else {
+          kSeluruh += absNominal;
+          categoryTotals[kategori] = (categoryTotals[kategori] || 0) + absNominal;
+          if (rowYear === currentYear) {
+            kTahunIni += absNominal;
+            monthlyKeluar[rowMonth] += absNominal;
+            if (rowMonth === currentMonth) {
+              kBulanIni += absNominal;
+              if (dateStr === todayStr) kHariIni += absNominal;
+            }
+          }
+        }
+      });
+    }
+  }
+
+  // 2. TAB KATEGORI
+  const sheetKat = ss.getSheetByName('Kategori');
+  const kategoriList = [];
+  if (sheetKat && sheetKat.getLastRow() >= 2) {
+    const dataKat = sheetKat.getRange(2, 1, sheetKat.getLastRow() - 1, 3).getValues();
+    dataKat.forEach(r => {
+      if (r[1]) {
+        const nama = String(r[1]).trim();
+        kategoriList.push({
+          no: r[0],
+          nama: nama,
+          tipe: String(r[2] || '').trim(),
+          totalSpend: categoryTotals[nama] || 0
+        });
+      }
+    });
+  }
+
+  // 3. TAB HUTANG PIUTANG
+  const sheetHp = ss.getSheetByName('HutangPiutang');
+  const hutangList = [];
+  if (sheetHp && sheetHp.getLastRow() >= 2) {
+    const dataHp = sheetHp.getRange(2, 1, sheetHp.getLastRow() - 1, 7).getValues();
+    dataHp.forEach(r => {
+      if (r[1]) {
+        const total = parseIndonesianNumber(r[2]);
+        const bayar = parseIndonesianNumber(r[3]);
+        const sisaRaw = r[4];
+        const sisa = (sisaRaw !== '' && sisaRaw !== null && sisaRaw !== undefined)
+          ? parseIndonesianNumber(sisaRaw)
+          : Math.max(0, total - bayar);
+        const pct = total > 0 ? Math.min(100, Math.round((bayar / total) * 100)) : 100;
+        hutangList.push({
+          no: r[0],
+          pihak: String(r[1]).trim(),
+          totalHutang: total,
+          sudahTerbayar: bayar,
+          belumTerbayar: sisa,
+          persenLunas: pct,
+          status: sisa <= 0 ? 'Lunas' : (String(r[5] || 'Belum Lunas').trim()),
+          ket: String(r[6] || '-').trim()
+        });
+      }
+    });
+  }
+
+  // 4. TAB HUTANG KANTOR
+  const sheetHk = ss.getSheetByName('HutangKantor');
+  const hkItems = [];
+  let hkTotalTagihan = 0, hkTotalDibayar = 0, hkTotalSisa = 0, hkColPaid = 6;
+
+  if (sheetHk && sheetHk.getLastRow() >= 1) {
+    const hkLastRow = sheetHk.getLastRow();
+    const hkLastCol = Math.max(sheetHk.getLastColumn(), 9);
+    const hkAll = sheetHk.getRange(1, 1, hkLastRow, hkLastCol).getValues();
+
+    let cNo = 0, cKomponen = 1, cPeriode = 2, cTanggal = 3, cTagihan = 4, cDibayar = 5, cSisa = 6, cStatus = 7, cKet = 8;
+
+    for (let r = 0; r < hkAll.length; r++) {
+      const row = hkAll[r];
+      const rowJoined = row.join(' ').toLowerCase();
+
+      if (rowJoined.includes('komponen') && (rowJoined.includes('periode') || rowJoined.includes('tagihan'))) {
+        cNo = findHeaderCol(row, ['no'], 0);
+        cKomponen = findHeaderCol(row, ['komponen'], 1);
+        cPeriode = findHeaderCol(row, ['periode'], 2);
+        cTanggal = findHeaderCol(row, ['tanggal'], 3);
+        cTagihan = findHeaderCol(row, ['total tagihan', 'tagihan'], 4);
+        cDibayar = findHeaderCol(row, ['sudah dibayar', 'dibayar'], 5);
+        cSisa = findHeaderCol(row, ['sisa'], 6);
+        cStatus = findHeaderCol(row, ['status'], 7);
+        cKet = findHeaderCol(row, ['keterangan', 'ket'], 8);
+        hkColPaid = cDibayar + 1;
+        continue;
+      }
+
+      const noStr = String(row[cNo] || '').trim();
+      const kompStr = String(row[cKomponen] || '').trim();
+      const perStr = String(row[cPeriode] || '').trim();
+      const tglStr = String(row[cTanggal] || '').trim();
+
+      const lowerCheck = (noStr + ' ' + kompStr + ' ' + perStr).toLowerCase();
+      if (
+        lowerCheck.includes('subtotal') ||
+        lowerCheck.includes('grand total') ||
+        lowerCheck.includes('total keseluruhan') ||
+        lowerCheck.includes('kewajiban tertunggak')
+      ) continue;
+
+      const hasMakan = kompStr.toLowerCase().includes('makan') || perStr.toLowerCase().includes('minggu');
+      const hasSewa = kompStr.toLowerCase().includes('sewa') || kompStr.toLowerCase().includes('motor') || perStr.toLowerCase().includes('bulan');
+
+      if ((hasMakan || hasSewa) && /^\d+$/.test(noStr)) {
+        const defaultTagihan = hasMakan ? 525000 : 850000;
+        const parsedTagihan = parseIndonesianNumber(row[cTagihan]);
+        const tagihanNum = parsedTagihan > 0 ? parsedTagihan : defaultTagihan;
+        const dibayarNum = parseIndonesianNumber(row[cDibayar]);
+        const sisaRaw = row[cSisa];
+        const parsedSisa = (sisaRaw !== '' && sisaRaw !== null && sisaRaw !== undefined)
+          ? parseIndonesianNumber(sisaRaw)
+          : (tagihanNum - dibayarNum);
+        const sisaNum = parsedSisa >= 0 ? parsedSisa : Math.max(0, tagihanNum - dibayarNum);
+
+        let statusText = String(row[cStatus] || '').trim();
+        if (!statusText) {
+          statusText = sisaNum <= 0 ? 'Lunas' : (dibayarNum > 0 ? 'Sebagian Dibayar' : 'Belum Dibayar');
+        }
+
+        hkItems.push({
+          sheetRow: r + 1,
+          paidCol: hkColPaid,
+          no: Number(noStr),
+          komponen: kompStr || (hasMakan ? 'Uang Makan' : 'Sewa Motor + Pulsa'),
+          periode: perStr,
+          tanggalPeriode: tglStr || '-',
+          tagihan: tagihanNum,
+          dibayar: dibayarNum,
+          sisa: sisaNum,
+          status: statusText,
+          keterangan: String(row[cKet] || '-').trim()
+        });
+
+        hkTotalTagihan += tagihanNum;
+        hkTotalDibayar += dibayarNum;
+        hkTotalSisa += sisaNum;
+      }
+    }
+  }
+
+  // 5. TAB REKENING BANK
+  const sheetBank = ss.getSheetByName('RekeningBank');
+  const bankList = [];
+  if (sheetBank && sheetBank.getLastRow() >= 2) {
+    const dataBank = sheetBank.getRange(2, 1, sheetBank.getLastRow() - 1, 5).getValues();
+    dataBank.forEach(r => {
+      if (r[1]) {
+        bankList.push({
+          no: r[0],
+          bank: String(r[1]).trim(),
+          norek: String(r[2] || '-').trim() || '-',
+          nama: String(r[3] || '-').trim(),
+          saldo: parseIndonesianNumber(r[4])
+        });
+      }
+    });
+  }
+
+  // 6. TAB PENGGUNA
+  const sheetUser = ss.getSheetByName('Pengguna');
+  const userList = [];
+  let activePassword = '12345';
+  let activeUser = 'Andri Irawan';
+  if (sheetUser && sheetUser.getLastRow() >= 2) {
+    const dataUser = sheetUser.getRange(2, 1, sheetUser.getLastRow() - 1, 5).getValues();
+    dataUser.forEach((r, idx) => {
+      if (r[1]) {
+        userList.push({ no: r[0], nama: String(r[1]), username: String(r[2]), role: String(r[4]) });
+        if (idx === 0) {
+          activeUser = String(r[1]);
+          activePassword = String(r[3]);
+        }
+      }
+    });
+  }
+
+  const sisaSaldo = pSeluruh - kSeluruh;
+  const savingsRate = pSeluruh > 0 ? Math.max(0, ((sisaSaldo / pSeluruh) * 100)).toFixed(1) : '0.0';
+  const expenseRatio = pSeluruh > 0 ? ((kSeluruh / pSeluruh) * 100).toFixed(1) : '0.0';
+
+  return {
+    spreadsheetTitle: ss.getName(),
+    spreadsheetUrl: ss.getUrl(),
+    generatedAt: Utilities.formatDate(now, tz, 'dd MMMM yyyy, HH:mm') + ' WIB',
+    kpi: {
+      pHariIni, pBulanIni, pTahunIni, pSeluruh,
+      kHariIni, kBulanIni, kTahunIni, kSeluruh,
+      sisaSaldo, savingsRate, expenseRatio
+    },
+    chart: {
+      labels: ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'],
+      masuk: monthlyMasuk,
+      keluar: monthlyKeluar
+    },
+    transactions: transactions.reverse(),
+    kategoriList,
+    hutangList,
+    hutangKantor: {
+      summary: { totalTagihan: hkTotalTagihan, totalDibayar: hkTotalDibayar, totalSisa: hkTotalSisa },
+      items: hkItems
+    },
+    bankList,
+    userList,
+    auth: { user: activeUser, password: activePassword }
+  };
+}
+
+// EKSPOR SPREADSHEET KE FILE DOWNLOADABLE (PDF / EXCEL XLSX)
+function exportSpreadsheetFile(format) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ssId = ss.getId();
+  const cleanTitle = ss.getName().replace(/[^a-zA-Z0-9 _-]/g, '').trim() || 'Laporan_Keuangan';
+  const ext = format === 'xlsx' ? 'xlsx' : 'pdf';
+  const mimeType = format === 'xlsx'
+    ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    : 'application/pdf';
+
+  const exportUrl = 'https://docs.google.com/spreadsheets/d/' + ssId + '/export?format=' + ext +
+    (ext === 'pdf' ? '&size=A4&portrait=false&fitw=true&gridlines=true&sheetnames=true' : '');
+
+  const response = UrlFetchApp.fetch(exportUrl, {
+    headers: {
+      Authorization: 'Bearer ' + ScriptApp.getOAuthToken()
+    },
+    muteHttpExceptions: true
+  });
+
+  if (response.getResponseCode() !== 200) {
+    return {
+      success: false,
+      message: 'Gagal mengekspor file (' + response.getResponseCode() + '). Pastikan izin akses sudah disetujui.'
+    };
+  }
+
+  const base64Data = Utilities.base64Encode(response.getBlob().getBytes());
+  return {
+    success: true,
+    filename: cleanTitle + '.' + ext,
+    mimeType: mimeType,
+    base64: base64Data
+  };
+}
+
+function addNewTransaction(txObj) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetTx = ss.getSheetByName('Transaksi');
+  if (!sheetTx) return { success: false, message: 'Tab Transaksi tidak ditemukan.' };
+
+  const lastRow = sheetTx.getLastRow();
+  const nextNo = Math.max(1, lastRow - 7);
+  const parts = String(txObj.tanggal || '').split('-');
+  const formattedDate = parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : txObj.tanggal;
+
+  sheetTx.appendRow([
+    nextNo,
+    formattedDate,
+    txObj.keterangan,
+    txObj.tipe,
+    txObj.kategori,
+    Number(txObj.nominal || 0),
+    txObj.metode || 'Transfer Bank',
+    'Berhasil',
+    txObj.catatan || txObj.keterangan
+  ]);
+
+  return { success: true, message: 'Transaksi baru berhasil disimpan ke Spreadsheet!' };
+}
+
+function updateHutangKantorPayment(sheetRow, paidCol, amount) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheetHk = ss.getSheetByName('HutangKantor');
+  if (!sheetHk || Number(sheetRow) <= 0) {
+    return { success: false, message: 'Baris di tab HutangKantor belum terdeteksi.' };
+  }
+  const nominal = parseIndonesianNumber(amount);
+  sheetHk.getRange(Number(sheetRow), Number(paidCol)).setValue(nominal);
+  return { success: true, message: 'Pembayaran hutang kantor berhasil diperbarui!' };
+}
